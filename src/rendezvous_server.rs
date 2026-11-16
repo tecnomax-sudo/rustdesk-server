@@ -675,6 +675,14 @@ impl RendezvousServer {
                     msg_out.set_test_nat_response(res);
                     Self::send_to_sink(sink, msg_out).await;
                 }
+                Some(rendezvous_message::Union::OnlineRequest(or)) if ws => {
+                    // Tecnomax: o cliente com allow-websocket=Y manda a consulta das
+                    // "bolinhas" para a porta 21115, que o check_ws do hbb_common traduz
+                    // para o mesmo /ws/id (21118). Responde aqui e deixa o cliente fechar.
+                    let msg_out = self.online_response(&or.peers).await;
+                    Self::send_to_sink(sink, msg_out).await;
+                    return true;
+                }
                 Some(rendezvous_message::Union::RegisterPk(_)) => {
                     let res = register_pk_response::Result::NOT_SUPPORT;
                     let mut msg_out = RendezvousMessage::new();
@@ -909,27 +917,32 @@ impl RendezvousServer {
         stream: &mut FramedStream,
         peers: Vec<String>,
     ) -> ResultType<()> {
-        let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
-        for (i, peer_id) in peers.iter().enumerate() {
-            if let Some(peer) = self.pm.get_in_memory(peer_id).await {
-                let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
-                // bytes index from left to right
-                let states_idx = i / 8;
-                let bit_idx = 7 - i % 8;
-                if elapsed < REG_TIMEOUT {
-                    states[states_idx] |= 0x01 << bit_idx;
-                }
-            }
-        }
+        let msg_out = self.online_response(&peers).await;
+        stream.send(&msg_out).await?;
+        Ok(())
+    }
 
+    /// Monta a OnlineResponse: um bit por id, na ordem pedida, ligado quando o peer
+    /// renovou o registro há menos de REG_TIMEOUT. Usada pela porta 21115 (TCP) e,
+    /// na Tecnomax, também pela sessão WebSocket (/ws/id), que é por onde chega a
+    /// consulta do cliente com allow-websocket=Y.
+    async fn online_response(&self, peers: &[String]) -> RendezvousMessage {
+        let mut online = Vec::with_capacity(peers.len());
+        for peer_id in peers {
+            let on = match self.pm.get_in_memory(peer_id).await {
+                Some(peer) => {
+                    (peer.read().await.last_reg_time.elapsed().as_millis() as i64) < REG_TIMEOUT
+                }
+                None => false,
+            };
+            online.push(on);
+        }
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_online_response(OnlineResponse {
-            states: states.into(),
+            states: encode_online_states(&online).into(),
             ..Default::default()
         });
-        stream.send(&msg_out).await?;
-
-        Ok(())
+        msg_out
     }
 
     #[inline]
@@ -1643,9 +1656,109 @@ async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType
     Ok(s)
 }
 
+/// Um bit por id, do bit mais alto para o mais baixo de cada byte (o cliente lê
+/// `states[i / 8] & (0x80 >> (i % 8))`); 0 ids -> 0 bytes, 1..=8 -> 1 byte, e assim por diante.
+fn encode_online_states(online: &[bool]) -> BytesMut {
+    let mut states = BytesMut::zeroed(online.len().div_ceil(8));
+    for (i, on) in online.iter().enumerate() {
+        if *on {
+            states[i / 8] |= 0x80 >> (i % 8);
+        }
+    }
+    states
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_states_bit_order_matches_client() {
+        assert!(encode_online_states(&[]).is_empty());
+        assert_eq!(&encode_online_states(&[true])[..], &[0x80]);
+        assert_eq!(&encode_online_states(&[false, true])[..], &[0x40]);
+        let mut v = vec![false; 9];
+        v[0] = true;
+        v[7] = true;
+        v[8] = true;
+        assert_eq!(&encode_online_states(&v)[..], &[0x81, 0x80]);
+        // mesma leitura que o query_online_states_ do cliente
+        let ids = [true, false, true, true, false, false, false, false, false, true, false];
+        let states = encode_online_states(&ids);
+        assert_eq!(states.len(), ids.len().div_ceil(8));
+        for (i, on) in ids.iter().enumerate() {
+            let bit = 0x01 << (7 - i % 8);
+            assert_eq!(states[i / 8] & bit == bit, *on, "id {i}");
+        }
+    }
+
+    #[hbb_common::tokio::test]
+    async fn online_request_is_answered_on_websocket_sink() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let s = TcpStream::connect(addr).await.unwrap();
+            let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(s, Role::Client, None)
+                .await;
+            let (_a, mut b) = ws.split();
+            match b.next().await {
+                Some(Ok(tungstenite::Message::Binary(bytes))) => bytes,
+                other => panic!("esperava resposta binária, veio {other:?}"),
+            }
+        });
+        let (s, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(s, Role::Server, None).await;
+        let (a, _b) = ws.split();
+        let mut sink = Some(Sink::Ws(a));
+        let mut msg = RendezvousMessage::new();
+        msg.set_online_request(OnlineRequest {
+            id: "123456789".to_owned(),
+            peers: vec!["111111111".to_owned(), "222222222".to_owned()],
+            ..Default::default()
+        });
+        let bytes = msg.write_to_bytes().unwrap();
+        let db = std::env::temp_dir().join(format!(
+            "hbbs-teste-online-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (tx, _rx) = mpsc::unbounded_channel::<Data>();
+        let mut rs = RendezvousServer {
+            tcp_punch: Default::default(),
+            ws_peers: Default::default(),
+            pm: PeerMap::with_db(db.to_str().unwrap()).await.unwrap(),
+            tx,
+            relay_servers: Default::default(),
+            relay_servers0: Default::default(),
+            rendezvous_servers: Default::default(),
+            inner: Arc::new(Inner {
+                serial: 0,
+                version: String::new(),
+                software_url: String::new(),
+                mask: None,
+                local_ip: String::new(),
+                sk: None,
+            }),
+        };
+        assert!(
+            rs.handle_tcp(&bytes, &mut sink, addr, "", true).await,
+            "a sessão deve continuar aberta para o cliente fechar"
+        );
+        let reply = timeout(5_000, client).await.unwrap().unwrap();
+        let reply = RendezvousMessage::parse_from_bytes(&reply).unwrap();
+        match reply.union {
+            Some(rendezvous_message::Union::OnlineResponse(r)) => {
+                // ids desconhecidos: os dois offline, um byte zerado
+                assert_eq!(&r.states[..], &[0u8]);
+            }
+            other => panic!("esperava OnlineResponse, veio {other:?}"),
+        }
+        std::fs::remove_file(&db).ok();
+    }
 
     #[test]
     fn ws_register_pk_detection() {

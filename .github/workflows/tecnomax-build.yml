@@ -14,7 +14,7 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
 
@@ -25,7 +25,7 @@ jobs:
           rustc --version
 
       - name: Cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -39,11 +39,15 @@ jobs:
       - name: Build
         run: cargo build --release --bin hbbs --bin hbbr
 
+      - name: SHA256
+        run: sha256sum target/release/hbbs target/release/hbbr | tee SHA256SUMS
+
       - name: Artefato
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hbbs-hbbr-linux-amd64
           path: |
             target/release/hbbs
             target/release/hbbr
+            SHA256SUMS
           if-no-files-found: error
