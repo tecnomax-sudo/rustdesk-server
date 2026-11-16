@@ -1,0 +1,30 @@
+[Unit]
+Description=Tecnomax Connect - hbbr (relay)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Environment=HOME=/opt/tecnomax-connect/dados
+# Limites do relay (15/11/2026). A chave publica do hbbs vai no instalador publico, entao
+# qualquer um pode usar este relay; a VPS (KVM 1, 1 vCPU) e dividida com outros servicos.
+# Unidade do hbbr: Mb/s = 1024*1024 bit/s, contando os dois sentidos da sessao.
+# TOTAL 200: teto de todo o relay, deixa folga para os outros servicos da VPS e para o SSH.
+# SINGLE 20: uma sessao de suporte usa poucos Mb/s; 20 cobre tela cheia com folga.
+# LIMIT_SPEED 8: velocidade de quem cai no downgrade (sessao acima de 66% do SINGLE em media
+#   depois de 30 min, padrao DOWNGRADE_THRESHOLD/DOWNGRADE_START_CHECK) e da blacklist.
+Environment=TOTAL_BANDWIDTH=200
+Environment=SINGLE_BANDWIDTH=20
+Environment=LIMIT_SPEED=8
+WorkingDirectory=/opt/tecnomax-connect/dados
+ExecStart=/opt/tecnomax-connect/bin/hbbr -k _
+User=tcconnect
+Group=tcconnect
+Restart=always
+RestartSec=5
+LimitNOFILE=1000000
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/tecnomax-connect/dados
+[Install]
+WantedBy=multi-user.target

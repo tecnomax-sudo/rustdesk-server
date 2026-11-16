@@ -1,0 +1,20 @@
+[Unit]
+Description=Tecnomax Connect - tunel Cloudflare (connect.tecnomax.tech)
+After=network-online.target tecnomax-connect-hbbs.service tecnomax-connect-hbbr.service
+Wants=network-online.target
+[Service]
+Type=notify
+TimeoutStartSec=30
+ExecStart=/opt/tecnomax-connect/bin/cloudflared --config /opt/tecnomax-connect/tunel/config.yml tunnel run
+User=tcconnect
+Group=tcconnect
+Restart=always
+RestartSec=5
+LimitNOFILE=1000000
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/tecnomax-connect/dados
+[Install]
+WantedBy=multi-user.target
